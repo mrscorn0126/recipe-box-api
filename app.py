@@ -5,22 +5,36 @@ and it trusts everyone. There is no authentication and no authorization yet.
 That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 """
 
+from datetime import datetime, timedelta
+import os
 import sqlite3
-from flask import request, jsonify
-from werkzeug.security import check_password_hash
-from flask import Flask, g, jsonify, request
 
+from flask import Flask, g, jsonify, request
 from werkzeug.security import generate_password_hash, check_password_hash
 
-def hash_password(plain_password: str) -> str:
-    return generate_password_hash(plain_password, method="pbkdf2:sha256")
+import jwt                      # PyJWT
+from dotenv import load_dotenv  # load environment variables from .env
 
-def verify_password(stored_hash: str, candidate_password: str) -> bool:
-    return check_password_hash(stored_hash, candidate_password)
+# Load environment variables from .env (if present)
+load_dotenv()
+
+# Get JWT secret from environment
+JWT_SECRET = os.getenv("JWT_SECRET")
+
+if not JWT_SECRET:
+    raise RuntimeError("JWT_SECRET is not set. Define it in your environment or .env file.")
 
 DATABASE = "recipes.db"
 
 app = Flask(__name__)
+
+
+def hash_password(plain_password: str) -> str:
+    return generate_password_hash(plain_password, method="pbkdf2:sha256")
+
+
+def verify_password(stored_hash: str, candidate_password: str) -> bool:
+    return check_password_hash(stored_hash, candidate_password)
 
 
 def get_db():
@@ -69,11 +83,40 @@ def get_recipe(recipe_id):
     return jsonify(recipe_to_dict(row))
 
 
+# ---------- AUTH HELPERS FOR THIS LESSON ----------
+
+def require_auth():
+    """Read and verify bearer token. Return payload or (response, status)."""
+    auth_header = request.headers.get("Authorization", "")
+
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "missing or invalid authorization header"}), 401
+
+    token = auth_header.split(" ", 1)[1].strip()
+
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "invalid token"}), 401
+
+    # Token is valid, return payload for caller to use
+    return payload, 200
+
+
+# ---------- WRITE ROUTES (PROTECTED) ----------
+
 @app.post("/recipes")
 def create_recipe():
+    # Require valid token
+    auth_result, status = require_auth()
+    if status != 200:
+        return auth_result, status
+    # auth_result is payload, e.g. auth_result["sub"] if you need it later
+
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
+
     db = get_db()
     try:
         cur = db.execute(
@@ -89,45 +132,25 @@ def create_recipe():
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
+
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
     return jsonify(recipe_to_dict(row)), 201
 
-@app.post("/login")
-def login():
-    data = request.get_json() or {}
-
-    username = data.get("username")
-    password = data.get("password")
-
- 
-    if not username or not password:
-        return jsonify({"error": "username and password are required"}), 400
-
-    db = get_db()
-
-    
-    row = db.execute(
-        "SELECT id, username, password_hash FROM users WHERE username = ?",
-        (username,),
-    ).fetchone()
-
-    
-    if row is None or not check_password_hash(row["password_hash"], password):
-        return jsonify({"error": "invalid credentials"}), 401
-
-    
-    return jsonify({
-        "id": row["id"],
-        "username": row["username"],
-    }), 200
 
 @app.patch("/recipes/<int:recipe_id>")
 def update_recipe(recipe_id):
+    # Require valid token
+    auth_result, status = require_auth()
+    if status != 200:
+        return auth_result, status
+    # auth_result is payload if you need it
+
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "a JSON body is required"}), 400
+
     fields, values = [], []
     for column in ("title", "ingredients", "instructions"):
         if column in data:
@@ -136,8 +159,10 @@ def update_recipe(recipe_id):
     if "is_public" in data:
         fields.append("is_public = ?")
         values.append(1 if data["is_public"] else 0)
+
     if not fields:
         return jsonify({"error": "nothing to update"}), 400
+
     values.append(recipe_id)
     db = get_db()
     try:
@@ -147,12 +172,33 @@ def update_recipe(recipe_id):
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
+
     if cur.rowcount == 0:
         return jsonify({"error": "recipe not found"}), 404
+
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (recipe_id,)
     ).fetchone()
     return jsonify(recipe_to_dict(row))
+
+
+@app.delete("/recipes/<int:recipe_id>")
+def delete_recipe(recipe_id):
+    # Require valid token
+    auth_result, status = require_auth()
+    if status != 200:
+        return auth_result, status
+    # auth_result is payload if you need it
+
+    db = get_db()
+    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.commit()
+    if cur.rowcount == 0:
+        return jsonify({"error": "recipe not found"}), 404
+    return "", 204
+
+
+# ---------- AUTH ROUTES ----------
 
 @app.post("/register")
 def register():
@@ -165,7 +211,6 @@ def register():
     if not username or not email or not password:
         return jsonify({"error": "username, email, and password are required"}), 400
 
-    # hash the password
     password_hash = hash_password(password)
 
     db = get_db()
@@ -188,17 +233,41 @@ def register():
         "username": username,
         "email": email,
     }), 201
-    
 
 
-@app.delete("/recipes/<int:recipe_id>")
-def delete_recipe(recipe_id):
+@app.post("/login")
+def login():
+    data = request.get_json() or {}
+
+    username = data.get("username")
+    password = data.get("password")
+
+    if not username or not password:
+        return jsonify({"error": "username and password are required"}), 400
+
     db = get_db()
-    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
-    db.commit()
-    if cur.rowcount == 0:
-        return jsonify({"error": "recipe not found"}), 404
-    return "", 204
+
+    row = db.execute(
+        "SELECT id, username, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+
+    if row is None or not check_password_hash(row["password_hash"], password):
+        return jsonify({"error": "invalid credentials"}), 401
+
+    payload = {
+        "sub": str(row["id"]),
+        "username": row["username"],
+        "exp": datetime.utcnow() + timedelta(hours=1),
+    }
+
+    token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+    return jsonify({
+        "id": row["id"],
+        "username": row["username"],
+        "token": token,
+    }), 200
 
 
 if __name__ == "__main__":
